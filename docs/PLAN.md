@@ -321,3 +321,9 @@
 - [x] 云端受保护配置的默认模型改为 `gpt-6.1-sol`，思考强度保持 `medium`。修改前已备份，其他配置及 33 个受保护文件不变；Core、扩展、任务包和本机 hermi 未改。
 - [x] `hermesctl restart`、`preflight` 和单次模型调用通过。网关已识别新模型；Lark 首次连接超时，自动重连后 websocket 连接成功。
 - [x] 2026-11-09 用户授权结果已成功收到，登录状态与实际用户接口均通过。my bots 真实点名测试得到 ASTRA 指定口令，已核对应用身份、请求和回复编号及同一话题；云端日志确认使用 `gpt-6.1-sol`，配置思考强度仍为 `medium`。#39 验收完成。授权页面 `20001` 的具体原因未证实，不把页面报错当成授权失败。说明见 `docs/IT-INSTALL.md`，证据在 `artifacts/astra-model-20261108/`。
+
+## 2026-12-03 ASTRA 默认模型（Deploy #45）
+
+- [x] 核实云端 ASTRA 原配置为 `gpt-6.1-sol`（因平台暂停 Codex 相关模型已返回 HTTP 401）；将云端受保护配置的默认模型改为平台对应的 `deepseek/deepseek-flash`，思考强度保持 `medium`。修改前已备份，其他配置及 551 个受保护文件不变；Core、扩展、任务包（含 `cron/jobs.json` 历史任务配置）和本机 hermi 未改。
+- [x] `hermesctl restart`、`preflight` 和单次模型调用通过，Lark websocket 连接成功并识别 `deepseek/deepseek-flash`（1000000 上下文）。
+- [x] my bots 真实点名测试得到 ASTRA 指定口令，已核对应用身份、请求和回复编号及同一话题；云端日志确认使用 `deepseek/deepseek-flash`，配置思考强度仍为 `medium`。#45 验收完成。说明见 `docs/IT-INSTALL.md`，证据在 `artifacts/astra-model-20261203/`。

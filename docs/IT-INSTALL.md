@@ -75,3 +75,11 @@ PM 权限按本人账号识别，不依赖群或话题。云端实际身份与�
 11 月 8 日因本机用户登录过期，真实群聊回归暂未完成。11 月 9 日用户反馈授权页面报 `20001`，但后台轮询已收到授权成功，用户登录状态为有效，实际用户接口调用也成功。页面错误的具体原因未证实；没有因此改权限、更新 CLI 或再次要求用户扫码。
 
 随后在已授权 my bots 群发送一条点名测试。ASTRA 返回指定口令，已核对应用身份、请求和回复编号及同一话题。云端日志确认这次群聊实际使用 `gpt-6.1-sol`，配置回读的思考强度仍为 `medium`。#39 的验收已完成。证据在本机忽略目录 `artifacts/astra-model-20261108/`，本次补验未改服务器配置或重启服务。
+
+## 2026-12-03 ASTRA 默认模型调整（#45）
+
+云端原默认模型为 `gpt-6.1-sol`（因平台暂停 Codex 相关模型，直接探测已返回 HTTP 401）。按平台 `/models` 列表及实测路由结果，云端默认模型已改为 `deepseek/deepseek-flash`（后端路由至 DeepSeek Flash），思考强度保持 `medium`。本次只改受保护 `data/config.yaml` 的 `model.default`。其他配置逐项比对不变，文件权限保持 0640，另有 551 个受保护文件哈希不变。修改前的备份在服务器 `data/backups/astra-model-20261203T093358Z/`。Core、扩展、任务包（含 `cron/jobs.json` 历史任务配置）和本机 hermi 未改。
+
+执行 `hermesctl restart` 后，`hermesctl preflight` 通过，容器镜像保持不变。网关日志已确认加载 `deepseek/deepseek-flash`（1000000 tokens）且 Lark websocket 连接成功；`hermes chat -Q --oneshot --max-turns 2 --run-budget 90 -q` 返回验收口令，退出码为 0。
+
+随后在已授权 my bots 群发送一条点名测试。ASTRA 返回指定口令，已核对应用身份、请求和回复编号及同一话题。云端日志确认这次群聊实际使用 `deepseek/deepseek-flash`，配置回读的思考强度仍为 `medium`。#45 的验收已完成。证据在本机忽略目录 `artifacts/astra-model-20261203/`。
