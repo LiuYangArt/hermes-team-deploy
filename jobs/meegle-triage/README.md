@@ -120,7 +120,7 @@ Lark 身份并回读实际 mention。CLI 人员结果为数组，不能按对象
 ## 单任务发布与核验
 
 事件执行复用已暂停的原任务授权，但不再继承云端主模型：原任务固定使用
-`gpt-5.6-sol` / `openai` / `medium`，避免主机器人切到不支持的模型后所有事件停在待分诊。
+`deepseek/deepseek-flash` / `openai` / `medium`，避免主机器人切到不支持的模型后所有事件停在待分诊。
 发布器会把代码版本目录设为可由 systemd 服务用户遍历，管理员通过 sudo 发布不会造成服务启动权限错误。
 
 ### 通知与身份回归清单（#43）
@@ -259,3 +259,12 @@ journalctl -u hermes-meegle-triage --since today --no-pager
 - [x] 创建规则不再通知创建人。
 - [x] 修改规则不再通知规则触发人。
 - [x] 刷新后重新打开两条规则，确认接收项已持久保存。
+
+### 2026-12-03 任务模型切换（#46）
+
+由于平台暂停 Codex 相关模型，事件分诊所复用的任务记录 `b7a8647e51e3` 原固定模型 `gpt-5.6-sol` 已不可用。本次在保留固定模型设计与所有业务代码不变的前提下，将云端该任务的 `model` 切换为 `deepseek/deepseek-flash`（保持 `provider=openai`、`base_url=null`、`reasoning_effort=medium`、`enabled=false`、`state=paused`）。
+
+- [x] 修改前已将完整受保护 `cron/jobs.json` 备份至服务器 `data/backups/meegle-triage-model-20261203T094947Z/jobs.json`，并经官方 `cron.jobs.update_job` 仅更新 `model` 字段；回读比对 1 条任务记录仅 `model` 变化，权限保持 `0600`。
+- [x] 复用已落盘的 `b7a8647e51e3` 记录并构造内存无副作用副本（关闭工具集且 `deliver="local"`），执行真实 `cron.scheduler.run_job` 演练返回验收口令；云端日志确认经 `https://llmapi-sg.projecthelius.com/v1` 调用 `deepseek/deepseek-flash`（`provider=custom`、`tool_turns=0`、`finish_reason=stop`）。
+- [x] 演练后核对 `cron/jobs.json` 与 `data/config.yaml` 哈希均无非预期变化，容器未重启；`hermes-meegle-triage.service` 保持 `active`，健康检查返回 `{"ok": true}`，`events.sqlite` 全部 78 条记录仍为 `done`。
+- [x] 严格守住无业务写入边界：未创建公开测试 GitHub Issue，未向任何 Meegle 业务单写入数据，未向 General Development 或其它生产群发测试消息；Core、公共扩展与其它任务未改动。证据保存在本机忽略目录 `artifacts/meegle-triage-model-20261203/`。
