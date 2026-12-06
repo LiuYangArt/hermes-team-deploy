@@ -83,3 +83,11 @@ PM 权限按本人账号识别，不依赖群或话题。云端实际身份与�
 执行 `hermesctl restart` 后，`hermesctl preflight` 通过，容器镜像保持不变。网关日志已确认加载 `deepseek/deepseek-flash`（1000000 tokens）且 Lark websocket 连接成功；`hermes chat -Q --oneshot --max-turns 2 --run-budget 90 -q` 返回验收口令，退出码为 0。
 
 随后在已授权 my bots 群发送一条点名测试。ASTRA 返回指定口令，已核对应用身份、请求和回复编号及同一话题。云端日志确认这次群聊实际使用 `deepseek/deepseek-flash`，配置回读的思考强度仍为 `medium`。#45 的验收已完成。证据在本机忽略目录 `artifacts/astra-model-20261203/`。
+
+## 2026-12-06 ASTRA 升级 Lark Card 2.0 易读样式（#47）
+
+以云端原运行镜像 `sha256:92772311678073f7ec2491f8ad61bc51cf8f94f2f489aa50420ea5ae933055ef` 为基底构建增量层，仅更新 `extensions/lark-topics/` 中的 `__init__.py`、`adapter.py`、`cards.py`、`replies.py`、`README.md` 五个文件并同步写入服务器构建目录 `/opt/hermes-team-deploy/extensions/lark-topics/`，新镜像 ID 为 `sha256:a51bbed4d35c7aebabbe7513d4f7f6bc8a9bf4d4eb7ed6c2f5e54b81fec01d5a`（同时打标 `hermes-team-official:issue-47-cards`）。Core、任务包、其余扩展与运行配置均未改。
+
+发布前已将旧镜像打标为 `hermes-team-official:before-issue-47`，并将构建及运行目录中的旧版 `lark-topics` 备份至服务器受保护目录 `data/backups/issue-47-20261206T064747Z/`（权限 0700）。`hermesctl preflight`、`hermesctl recreate` 与 `hermes gateway start` 通过，网关以 `hermes` 用户运行并重连 Lark WebSocket；构建目录、镜像内插件与运行目录三处 5 个文件哈希与本地一致，发布前后比对 561 个受保护文件（`bot.env`、`config.yaml`、`SOUL.md`、`lark-access`、`personal-auth`、`skills` 等）哈希逐字节一致。
+
+在已授权 my bots 群完成云端 ASTRA 真实端到端回读：短问答直答保持轻量 `text`（`om_x100b7e641926b4a4ff43f27aef6b0d1`）；工具执行回合首发进度气泡并原地 `patch` 更新为含原生表格与 `<details>` 折叠代码块（`▶ 展开查看细节`）的 Card 2.0（`om_x100b7e64197034a4ffe03fbfd464fa0`，同话题仅 1 条回复且 `updated=true`）；同话题内验证 `standalone_send`（`om_x100b7e6415b968a0ff33d5b9b7f1b48`）与锁卡回执保留原命令明细 Card 2.0（`om_x100b7e64154a78a4ffa70f3743d1efb`）均由 `cli_aa2206054ca2ded3` 发出并回读成功。证据保存至本机忽略目录 `artifacts/issue-47/`。
