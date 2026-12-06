@@ -7,10 +7,23 @@ actually builds the platform.
 
 from __future__ import annotations
 
+from .cards import LARK_STYLE_GUIDANCE
+
 
 def _official(name):
     from plugins.platforms.feishu import adapter as official
     return getattr(official, name)
+
+
+def _on_lark_turn(platform="", **_kwargs):
+    if str(platform or "").strip().lower() != "feishu":
+        return None
+    return {"context": LARK_STYLE_GUIDANCE}
+
+
+def _standalone_send(*args, **kwargs):
+    from .adapter import standalone_send
+    return standalone_send(*args, **kwargs)
 
 
 def register(ctx) -> None:
@@ -24,6 +37,7 @@ def register(ctx) -> None:
         return LarkTopicAdapter(config)
 
     adapter_factory._lark_topics = True
+    ctx.register_hook("pre_llm_call", _on_lark_turn)
     ctx.register_platform(
         name="feishu",
         label="Feishu / Lark",
@@ -39,7 +53,7 @@ def register(ctx) -> None:
         allowed_users_env="FEISHU_ALLOWED_USERS",
         allow_all_env="FEISHU_ALLOW_ALL_USERS",
         cron_deliver_env_var="FEISHU_HOME_CHANNEL",
-        standalone_sender_fn=lambda *args, **kwargs: _official("_standalone_send")(*args, **kwargs),
+        standalone_sender_fn=_standalone_send,
         max_message_length=8000,
         emoji="🪽",
         allow_update_command=True,

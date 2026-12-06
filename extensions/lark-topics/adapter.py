@@ -7,16 +7,19 @@ keeping the stock topic behavior.
 
 from __future__ import annotations
 
-import logging
+import asyncio
 import json
+import logging
+import os
 import threading
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from gateway.platforms.base import SendResult
 from hermes_constants import get_hermes_home
 from plugins.platforms.feishu.adapter import FeishuAdapter
 
-from . import replies
+from . import cards, replies
 from .routing import (
     InboundDecision, TopicStore, is_server_thread_id, sender_id_from_get_response,
     sender_is_this_bot, thread_fields_from_response,
@@ -25,6 +28,21 @@ from .routing import (
 logger = logging.getLogger(__name__)
 
 REQUIRED_SEAMS = ("_dispatch_inbound_event", "_admit", "_send_raw_message")
+
+_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+_VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
+_AUDIO_EXTS = {".ogg", ".opus", ".mp3", ".wav", ".m4a", ".flac"}
+
+
+def _tr(key: str, default: str, **kwargs: Any) -> str:
+    try:
+        from agent.i18n import t
+        value = t(key, **kwargs)
+        if value and value != key:
+            return value
+    except Exception:
+        pass
+    return default.format(**kwargs) if kwargs else default
 
 
 class TopicSendRefusal:
@@ -65,6 +83,140 @@ class LarkTopicAdapter(FeishuAdapter):
         self._approval_action_lock = threading.Lock()
         self._settled_approval_cards: dict[tuple[Any, str], dict[str, Any]] = {}
 
+    def _supports_card_transport(self) -> bool:
+        return (
+            getattr(self, "_client", None) is not None
+            and callable(getattr(self, "_feishu_send_with_retry", None))
+        )
+
+    @staticmethod
+    def _build_patch_message_body(*, content: str) -> Any:
+        try:
+            from lark_oapi.api.im.v1 import PatchMessageRequestBody
+            return PatchMessageRequestBody.builder().content(content).build()
+        except Exception:
+            return SimpleNamespace(content=content)
+
+    @staticmethod
+    def _build_patch_message_request(message_id: str, request_body: Any) -> Any:
+        try:
+            from lark_oapi.api.im.v1 import PatchMessageRequest
+            return PatchMessageRequest.builder().message_id(message_id).request_body(request_body).build()
+        except Exception:
+            return SimpleNamespace(message_id=message_id, request_body=request_body)
+
+    async def _send_card_message(
+        self, chat_id: str, card: dict[str, Any], *, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
+    ) -> SendResult:
+        if not getattr(self, "_client", None):
+            return SendResult(success=False, error="Not connected")
+        try:
+            response = await self._feishu_send_with_retry(
+                chat_id=chat_id,
+                msg_type="interactive",
+                payload=json.dumps(card, ensure_ascii=False),
+                reply_to=reply_to,
+                metadata=metadata,
+            )
+            return self._finalize_send_result(response, "send card failed")
+        except Exception as exc:
+            logger.warning("[LarkTopics] Card send error: %s", exc, exc_info=True)
+            return SendResult(success=False, error=str(exc))
+
+    async def _patch_card_message(self, message_id: str, card: dict[str, Any]) -> SendResult:
+        if not getattr(self, "_client", None):
+            return SendResult(success=False, error="Not connected")
+        if not message_id:
+            return SendResult(success=False, error="Missing message_id")
+        try:
+            payload = json.dumps(card, ensure_ascii=False)
+            body = self._build_patch_message_body(content=payload)
+            request = self._build_patch_message_request(message_id, body)
+            response = await self._run_blocking(self._client.im.v1.message.patch, request)
+            result = self._finalize_send_result(response, "patch card failed")
+            if result.success and not getattr(result, "message_id", None):
+                result.message_id = message_id
+            return result
+        except Exception as exc:
+            logger.warning("[LarkTopics] Failed to patch card %s: %s", message_id, exc, exc_info=True)
+            return SendResult(success=False, error=str(exc))
+
+    @staticmethod
+    def _is_topic_refusal(result: SendResult) -> bool:
+        return isinstance(getattr(result, "raw_response", None), TopicSendRefusal)
+
+    async def _send_single_card_or_fallback(
+        self, chat_id: str, chunk: str, *, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
+    ) -> SendResult:
+        card = cards.build_reply_card(chunk, force=True)
+        if card is not None:
+            result = await self._send_card_message(chat_id, card, reply_to=reply_to, metadata=metadata)
+            if result.success or self._is_topic_refusal(result):
+                return result
+            logger.warning("[LarkTopics] Reply card rejected (%s); falling back to post/text", result.error)
+        return await super().send(chat_id, chunk, reply_to=reply_to, metadata=metadata)
+
+    async def _send_formatted(
+        self, chat_id: str, content: str, *, reply_to: Optional[str], metadata: Optional[dict[str, Any]],
+    ) -> SendResult:
+        if not self._supports_card_transport():
+            return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
+        formatted = self.format_message(content or "")
+        if not cards.should_use_reply_card(formatted):
+            return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
+        limit = int(getattr(self, "MAX_MESSAGE_LENGTH", 0) or 8000)
+        chunks = cards.split_reply_for_cards(formatted, max_chars=limit)
+        if not chunks:
+            return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
+        last_result = SendResult(success=False, error="Empty reply")
+        for chunk in chunks:
+            last_result = await self._send_single_card_or_fallback(
+                chat_id, chunk, reply_to=reply_to, metadata=metadata,
+            )
+            if not last_result.success:
+                return last_result
+        return last_result
+
+    async def _send_exec_approval_prompt(self, prompt: Any) -> SendResult:
+        if not getattr(self, "_client", None):
+            return SendResult(success=False, error="Not connected")
+        try:
+            approval_id = next(self._approval_counter)
+            title = _tr("gateway.exec_approval.header", "⚠️ 需要执行审批")
+            if callable(getattr(self, "_ea_deadline_line", None)):
+                deadline_text = self._ea_deadline_line().strip()
+            else:
+                deadline_text = "超时未操作将自动拒绝。"
+            card_actions = [
+                (label, self._EA_CARD_ACTIONS[choice], style)
+                for label, choice, style in prompt.actions
+            ]
+            card = cards.build_exec_approval_card(
+                title=title,
+                command=str(getattr(prompt, "command", "") or ""),
+                reason=str(getattr(prompt, "description", "") or ""),
+                deadline_text=deadline_text,
+                actions=card_actions,
+                approval_id=approval_id,
+                smart_denied=bool(getattr(prompt, "smart_denied", False)),
+            )
+            result = await self._send_interactive_card(
+                prompt.chat_id, card, prompt.metadata, "send_exec_approval failed",
+                state_map=self._approval_state, state_id=approval_id, session_key=prompt.session_key,
+            )
+            if result.success:
+                state = self._approval_state.get(approval_id)
+                if state is not None:
+                    state.update({
+                        "command": str(getattr(prompt, "command", "") or ""),
+                        "reason": str(getattr(prompt, "description", "") or ""),
+                        "prompt_text": str(getattr(prompt, "text", "") or ""),
+                    })
+            return result
+        except Exception as exc:
+            logger.warning("[LarkTopics] send_exec_approval failed: %s", exc)
+            return SendResult(success=False, error=str(exc))
+
     async def _send_interactive_card(
         self, chat_id: str, card: dict[str, Any], metadata: Optional[dict[str, Any]], failure_message: str, *,
         state_map: dict[int, dict[str, str]], state_id: int, session_key: str,
@@ -89,16 +241,92 @@ class LarkTopicAdapter(FeishuAdapter):
         return result
 
     @staticmethod
-    def _expired_approval_card() -> dict[str, Any]:
-        message = "这个批准请求已过期或已被处理。本次点击没有批准或执行任何命令，请查看本话题中的任务结果。"
-        return {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "title": {"content": "批准已失效", "tag": "plain_text"},
-                "template": "grey",
-            },
-            "elements": [{"tag": "markdown", "content": message}],
-        }
+    def _expired_approval_card(
+        *, command: str = "", reason: str = "", prompt_text: str = "",
+    ) -> dict[str, Any]:
+        return cards.build_expired_approval_card(
+            command=command, reason=reason, prompt_text=prompt_text,
+        )
+
+    @staticmethod
+    def _build_resolved_approval_card(
+        *, choice: str, user_name: str, command: str = "", reason: str = "", prompt_text: str = "",
+    ) -> dict[str, Any]:
+        return cards.build_resolved_approval_card(
+            choice=choice, user_name=user_name, command=command, reason=reason, prompt_text=prompt_text,
+        )
+
+    @staticmethod
+    def _build_update_prompt_card(*, prompt: str, default: str, prompt_id: int) -> dict[str, Any]:
+        return cards.build_update_prompt_card(
+            title=_tr("platform.feishu.update_prompt.title", "确认更新"),
+            prompt=prompt,
+            default=default,
+            prompt_id=prompt_id,
+            yes_label=_tr("platform.feishu.update_prompt.answer_yes", "确认"),
+            no_label=_tr("platform.feishu.update_prompt.answer_no", "取消"),
+        )
+
+    @staticmethod
+    def _build_resolved_update_prompt_card(*, answer: str, user_name: str, prompt: str = "") -> dict[str, Any]:
+        yes = answer == "y"
+        word = _tr(
+            "platform.feishu.update_prompt.word_yes" if yes else "platform.feishu.update_prompt.word_no",
+            "已确认" if yes else "已取消",
+        )
+        title = _tr(
+            "platform.feishu.update_prompt.answered_title",
+            "{icon} {answer}",
+            icon="✅" if yes else "❌",
+            answer=word,
+        )
+        return cards.build_resolved_update_prompt_card(
+            title=title, answer=answer, user_name=user_name, prompt=prompt,
+        )
+
+    async def send_update_prompt(
+        self, chat_id: str, prompt: str, default: str = "", session_key: str = "",
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        if not getattr(self, "_client", None):
+            return SendResult(success=False, error="Not connected")
+        try:
+            prompt_id = next(self._update_prompt_counter)
+            card = self._build_update_prompt_card(prompt=prompt, default=default, prompt_id=prompt_id)
+            result = await self._send_interactive_card(
+                chat_id, card, metadata, "send_update_prompt failed",
+                state_map=self._update_prompt_state, state_id=prompt_id, session_key=session_key,
+            )
+            if result.success:
+                state = self._update_prompt_state.get(prompt_id)
+                if state is not None:
+                    state["prompt"] = str(prompt or "")
+            return result
+        except Exception as exc:
+            logger.warning("[LarkTopics] send_update_prompt failed: %s", exc)
+            return SendResult(success=False, error=str(exc))
+
+    def _handle_update_prompt_card_action(self, *, event: Any, action_value: dict[str, Any], loop: Any) -> Any:
+        prompt_id = action_value.get("update_prompt_id")
+        if prompt_id is None:
+            return self._card_response()
+        state = self._update_prompt_state.get(prompt_id)
+        if not state:
+            return self._card_response()
+        answer = str(action_value.get("hermes_update_prompt_action", "") or "").strip().lower()
+        if answer not in {"y", "n"}:
+            return self._card_response()
+        checked = self._validate_card_action(event=event, state=state, label="update prompt", ident=prompt_id)
+        if checked is None:
+            return self._card_response()
+        open_id, chat_id, user_name = checked
+        saved_prompt = str(state.get("prompt", "") or "")
+        coro = self._resolve_update_prompt(prompt_id, answer, user_name, open_id=open_id, chat_id=chat_id)
+        if not self._submit_on_loop(loop, coro):
+            return self._card_response()
+        return self._card_response(
+            self._build_resolved_update_prompt_card(answer=answer, user_name=user_name, prompt=saved_prompt)
+        )
 
     def _handle_approval_card_action(self, *, event: Any, action_value: dict[str, Any], loop: Any) -> Any:
         approval_id = action_value.get("approval_id")
@@ -120,9 +348,14 @@ class LarkTopicAdapter(FeishuAdapter):
             state = self._approval_state.get(approval_id)
             if not state:
                 return self._card_response(self._expired_approval_card())
+            command = str(state.get("command", "") or "")
+            reason = str(state.get("reason", "") or "")
+            prompt_text = str(state.get("prompt_text", "") or "")
             expected_message_id = str(state.get("message_id", "") or "")
             if not expected_message_id or callback_message_id != expected_message_id:
-                return self._card_response(self._expired_approval_card())
+                return self._card_response(
+                    self._expired_approval_card(command=command, reason=reason, prompt_text=prompt_text)
+                )
             checked = self._validate_card_action(
                 event=event, state=state, label="approval", ident=approval_id,
             )
@@ -132,15 +365,21 @@ class LarkTopicAdapter(FeishuAdapter):
             request_id = state.get("request_id", "")
             if not request_id:
                 self._approval_state.pop(approval_id, None)
-                return self._card_response(self._expired_approval_card())
+                return self._card_response(
+                    self._expired_approval_card(command=command, reason=reason, prompt_text=prompt_text)
+                )
             from tools.approval import resolve_gateway_approval
             count = resolve_gateway_approval(
                 state.get("session_key", ""), choice, request_id=request_id,
             )
             self._approval_state.pop(approval_id, None)
             if count != 1:
-                return self._card_response(self._expired_approval_card())
-            resolved_card = self._build_resolved_approval_card(choice=choice, user_name=user_name)
+                return self._card_response(
+                    self._expired_approval_card(command=command, reason=reason, prompt_text=prompt_text)
+                )
+            resolved_card = self._build_resolved_approval_card(
+                choice=choice, user_name=user_name, command=command, reason=reason, prompt_text=prompt_text,
+            )
             if len(settled) >= 256:
                 settled.pop(next(iter(settled)))
             settled[(approval_id, callback_message_id)] = resolved_card
@@ -275,7 +514,12 @@ class LarkTopicAdapter(FeishuAdapter):
                 text = replies.closing_text(message_id, outcome_name)
                 if text and turn.message_id:
                     chat_id = getattr(getattr(event, "source", None), "chat_id", "") or ""
-                    result = await super().edit_message(chat_id, turn.message_id, text, finalize=True)
+                    if turn.is_card:
+                        result = await self._patch_card_message(
+                            turn.message_id, cards.build_status_card(text, outcome_name),
+                        )
+                    else:
+                        result = await super().edit_message(chat_id, turn.message_id, text, finalize=True)
                     if not result.success:
                         logger.warning("[LarkTopics] reply cleanup failed: %s", result.error)
         await super().on_processing_complete(event, outcome)
@@ -285,7 +529,7 @@ class LarkTopicAdapter(FeishuAdapter):
     ) -> SendResult:
         turn = replies.current()
         if turn is None:
-            return await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
+            return await self._send_formatted(chat_id, content, reply_to=reply_to, metadata=metadata)
         return await replies.settle_on_cancel(self._send_locked(chat_id, content, reply_to, metadata))
 
     async def _send_locked(self, chat_id, content, reply_to, metadata) -> SendResult:
@@ -298,7 +542,23 @@ class LarkTopicAdapter(FeishuAdapter):
         final = bool((metadata or {}).get("notify"))
         if decision == "create" and not final:
             limit = int(getattr(self, "MAX_MESSAGE_LENGTH", 0) or 0)
-            content = replies.clip_progress(self.format_message(content or ""), limit)
+            clipped = replies.clip_progress(self.format_message(content or ""), limit)
+            if self._supports_card_transport():
+                result = await self._send_card_message(
+                    chat_id, cards.build_progress_card(clipped), reply_to=reply_to, metadata=metadata,
+                )
+                if getattr(result, "success", False) and getattr(result, "message_id", None):
+                    replies.note_created(str(result.message_id), is_card=True)
+                    replies.current().visible_text = clipped
+                    return result
+                if self._is_topic_refusal(result):
+                    return result
+                logger.warning("[LarkTopics] Progress card create failed (%s); falling back to post/text", result.error)
+            result = await super().send(chat_id, clipped, reply_to=reply_to, metadata=metadata)
+            if getattr(result, "success", False) and getattr(result, "message_id", None):
+                replies.note_created(str(result.message_id), is_card=False)
+                replies.current().visible_text = clipped
+            return result
         if decision == "ignore":
             turn = replies.current()
             return SendResult(success=True, message_id=turn.message_id if turn else None)
@@ -307,7 +567,7 @@ class LarkTopicAdapter(FeishuAdapter):
             return await self._reuse_reply(
                 chat_id, turn.message_id or "", content, reply_to, metadata, final=final,
             )
-        result = await super().send(chat_id, content, reply_to=reply_to, metadata=metadata)
+        result = await self._send_formatted(chat_id, content, reply_to=reply_to, metadata=metadata)
         if getattr(result, "success", False) and getattr(result, "message_id", None):
             replies.note_created(str(result.message_id))
             replies.current().visible_text = content
@@ -337,14 +597,17 @@ class LarkTopicAdapter(FeishuAdapter):
     async def _edit_progress(self, chat_id, message_id, content) -> SendResult:
         turn = replies.current()
         limit = int(getattr(self, "MAX_MESSAGE_LENGTH", 0) or 0)
-        content = replies.clip_progress(self.format_message(content or ""), limit)
-        if content == turn.visible_text or turn.progress_edits >= replies.MAX_PROGRESS_EDITS:
+        clipped = replies.clip_progress(self.format_message(content or ""), limit)
+        if clipped == turn.visible_text or turn.progress_edits >= replies.MAX_PROGRESS_EDITS:
             return SendResult(success=True, message_id=message_id)
         # Count attempts too: a lost acknowledgement may still consume an edit.
         turn.progress_edits += 1
-        result = await super().edit_message(chat_id, message_id, content)
+        if turn.is_card:
+            result = await self._patch_card_message(message_id, cards.build_progress_card(clipped))
+        else:
+            result = await super().edit_message(chat_id, message_id, clipped)
         if result.success:
-            turn.visible_text = content
+            turn.visible_text = clipped
         return result
 
     async def _reuse_reply(
@@ -356,7 +619,10 @@ class LarkTopicAdapter(FeishuAdapter):
         if not final:
             return await self._edit_progress(chat_id, message_id, formatted)
         turn = replies.current()
-        chunks = replies.split_final(formatted, limit)
+        if turn.is_card:
+            chunks = cards.split_reply_for_cards(formatted, max_chars=limit or 8000)
+        else:
+            chunks = replies.split_final(formatted, limit)
         if not chunks:
             return SendResult(success=False, error="Empty final reply")
         if turn.final_chunks and turn.final_chunks != chunks:
@@ -364,12 +630,28 @@ class LarkTopicAdapter(FeishuAdapter):
         turn.final_chunks = chunks
         result = SendResult(success=True, message_id=message_id)
         if turn.next_final_chunk == 0:
-            result = await super().edit_message(chat_id, message_id, chunks[0], finalize=True)
+            if turn.is_card:
+                card0 = cards.build_reply_card(chunks[0], force=True)
+                used_simple = False
+                if card0 is None:
+                    card0 = cards.build_simple_markdown_card(chunks[0])
+                    used_simple = True
+                result = await self._patch_card_message(message_id, card0)
+                if not getattr(result, "success", False) and not used_simple:
+                    logger.warning("[LarkTopics] Final card patch rejected (%s); retrying with simple card", result.error)
+                    result = await self._patch_card_message(message_id, cards.build_simple_markdown_card(chunks[0]))
+            else:
+                result = await super().edit_message(chat_id, message_id, chunks[0], finalize=True)
             if not getattr(result, "success", False):
                 return result
             turn.next_final_chunk = 1
         for chunk in chunks[turn.next_final_chunk:]:
-            extra = await super().send(chat_id, chunk, reply_to=reply_to, metadata=metadata)
+            if turn.is_card:
+                extra = await self._send_single_card_or_fallback(
+                    chat_id, chunk, reply_to=reply_to, metadata=metadata,
+                )
+            else:
+                extra = await super().send(chat_id, chunk, reply_to=reply_to, metadata=metadata)
             if not getattr(extra, "success", False):
                 return extra
             turn.next_final_chunk += 1
@@ -526,6 +808,51 @@ class LarkTopicAdapter(FeishuAdapter):
         return thread_id, root_id
 
 
+async def standalone_send(
+    pconfig: Any,
+    chat_id: str,
+    message: str,
+    *,
+    thread_id: Optional[str] = None,
+    media_files: Optional[Any] = None,
+    force_document: bool = False,
+) -> dict[str, Any]:
+    """Out-of-process delivery (cron / send_message) reusing Card 2.0 & topic routing."""
+    from plugins.platforms.feishu import adapter as official
+
+    if not await asyncio.to_thread(official._load_lark_oapi):
+        return official.send_error("Feishu dependencies not installed. Run `hermes setup` to install Feishu support.")
+    try:
+        adapter = LarkTopicAdapter(pconfig)
+        adapter._client = adapter._build_lark_client(official._sdk_domain(getattr(adapter, "_domain_name", "feishu")))
+        metadata = {"thread_id": thread_id} if thread_id else None
+        last_result = None
+        if (message or "").strip():
+            last_result = await adapter.send(chat_id, message, metadata=metadata)
+            if not last_result.success:
+                return official.send_error(f"Feishu send failed: {last_result.error}")
+        for media_path, _is_voice in media_files or []:
+            if not os.path.exists(media_path):
+                return official.send_error(f"Media file not found: {media_path}")
+            ext = os.path.splitext(media_path)[1].lower()
+            if ext in _IMAGE_EXTS:
+                sender = adapter.send_image_file
+            elif ext in _VIDEO_EXTS:
+                sender = adapter.send_video
+            elif ext in _AUDIO_EXTS:
+                sender = adapter.send_voice
+            else:
+                sender = adapter.send_document
+            last_result = await sender(chat_id, media_path, metadata=metadata)
+            if not last_result.success:
+                return official.send_error(f"Feishu media send failed: {last_result.error}")
+        if last_result is None:
+            return official.send_error("No deliverable text or media remained after processing MEDIA tags")
+        return {"success": True, "platform": "feishu", "chat_id": chat_id, "message_id": last_result.message_id}
+    except Exception as exc:
+        return official.send_error(f"Feishu send failed: {exc}")
+
+
 def _sender_open_id(sender_id: Any) -> Optional[str]:
     if sender_id is None:
         return None
@@ -543,7 +870,6 @@ def _message_preview(message: Any) -> str:
     if not isinstance(raw, str):
         return ""
     try:
-        import json
         payload = json.loads(raw)
     except (TypeError, ValueError):
         return raw[:200]

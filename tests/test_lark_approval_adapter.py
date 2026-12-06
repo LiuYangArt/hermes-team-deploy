@@ -74,7 +74,7 @@ def load_adapter():
     modules["plugins.platforms"].__path__ = []
     modules["plugins.platforms.feishu"].__path__ = []
     with patch.dict(sys.modules, modules):
-        for name in ("replies", "routing", "adapter"):
+        for name in ("cards", "replies", "routing", "adapter"):
             spec = importlib.util.spec_from_file_location(f"{PACKAGE}.{name}", EXTENSION / f"{name}.py")
             module = importlib.util.module_from_spec(spec)
             sys.modules[spec.name] = module
@@ -116,7 +116,13 @@ class LarkApprovalAdapterTest(unittest.IsolatedAsyncioTestCase):
         result = await self._send("current")
         self.assertTrue(result.success)
         response = self._click("approve_once")
-        self.assertEqual(response, {"resolved": "once", "user": "admin"})
+        self.assertEqual(response["schema"], "2.0")
+        self.assertEqual(response["header"]["template"], "green")
+        serialized = str(response["body"]["elements"])
+        self.assertIn("已批准一次", serialized)
+        self.assertIn("admin", serialized)
+        self.assertIn("rm -rf /tmp/demo", serialized)
+        self.assertIn("危险操作需要确认", serialized)
         self.assertEqual(self.resolutions, [("session", "once", "current")])
         self.assertEqual([item["request_id"] for item in self.pending], ["old"])
 
@@ -130,10 +136,15 @@ class LarkApprovalAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.pending = [{"request_id": "current"}]
         await self._send("current")
         wrong = self._click("approve_once", message="old-card")
-        self.assertIn("本次点击没有批准或执行任何命令", wrong["elements"][0]["content"])
+        self.assertEqual(wrong["schema"], "2.0")
+        self.assertEqual(wrong["header"]["template"], "grey")
+        self.assertIn("本次点击没有批准或执行任何命令", wrong["body"]["elements"][0]["content"])
+        self.assertIn("rm -rf /tmp/demo", str(wrong["body"]["elements"]))
         self.assertEqual(self.resolutions, [])
-        self.assertEqual(self._click("deny"), {"resolved": "deny", "user": "admin"})
-        self.assertEqual(self._click("deny"), {"resolved": "deny", "user": "admin"})
+        first_deny = self._click("deny")
+        second_deny = self._click("deny")
+        self.assertEqual(first_deny["header"]["template"], "red")
+        self.assertEqual(first_deny, second_deny)
         self.assertEqual(self.resolutions, [("session", "deny", "current")])
 
     async def test_processed_elsewhere_and_unauthorized_clicks_do_not_claim_approval(self):
@@ -144,15 +155,22 @@ class LarkApprovalAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.resolutions, [])
         self.pending.clear()
         expired = self._click("approve_once")
-        self.assertIn("本次点击没有批准或执行任何命令", expired["elements"][0]["content"])
+        self.assertEqual(expired["schema"], "2.0")
+        self.assertIn("本次点击没有批准或执行任何命令", expired["body"]["elements"][0]["content"])
         self.assertEqual(self.resolutions, [("session", "once", "current")])
 
     async def _send(self, request_id):
         metadata = {"exec_approval_request_id": request_id} if request_id else {}
-        return await self.adapter._send_interactive_card(
+        result = await self.adapter._send_interactive_card(
             "chat", {}, metadata, "failed", state_map=self.adapter._approval_state,
             state_id=4, session_key="session",
         )
+        if result.success and 4 in self.adapter._approval_state:
+            self.adapter._approval_state[4].update({
+                "command": "rm -rf /tmp/demo",
+                "reason": "危险操作需要确认",
+            })
+        return result
 
     def _click(self, action, *, message="card", actor="admin"):
         event = SimpleNamespace(

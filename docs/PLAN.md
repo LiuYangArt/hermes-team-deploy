@@ -327,3 +327,9 @@
 - [x] 核实云端 ASTRA 原配置为 `gpt-6.1-sol`（因平台暂停 Codex 相关模型已返回 HTTP 401）；将云端受保护配置的默认模型改为平台对应的 `deepseek/deepseek-flash`，思考强度保持 `medium`。修改前已备份，其他配置及 551 个受保护文件不变；Core、扩展、任务包（含 `cron/jobs.json` 历史任务配置）和本机 hermi 未改。
 - [x] `hermesctl restart`、`preflight` 和单次模型调用通过，Lark websocket 连接成功并识别 `deepseek/deepseek-flash`（1000000 上下文）。
 - [x] my bots 真实点名测试得到 ASTRA 指定口令，已核对应用身份、请求和回复编号及同一话题；云端日志确认使用 `deepseek/deepseek-flash`，配置思考强度仍为 `medium`。#45 验收完成。说明见 `docs/IT-INSTALL.md`，证据在 `artifacts/astra-model-20261203/`。
+
+## 2026-12-06 Lark 消息易读 Card 2.0 样式（Deploy #47）
+
+- [x] 归属 Deploy `extensions/lark-topics/` 与 `rules/`（不动 Core 与业务任务）：新增 `cards.py` 实现 Markdown → 无框 Card 2.0（原生 `table`、默认收起 `collapsible_panel` 支持内嵌代码块、`#`/`##`/`###` 柔化、28KB 分片与降级保护）；带进度回合首发即用极简 Card 2.0 并全程通过 `im.v1.message.patch` 原地刷新；同步升级审批卡与更新确认卡 2.0（锁卡与失效回执折叠保留原命令与原因）；`standalone_send` 与 `feishu` 专属 `pre_llm_call` 排版指引已接入。
+- [x] 本地标准库单测（75 + 9 + 15 = 99 项）与镜像内 Core 耦合测试（96 项，含 `test_execution_approval_access.py` 和 `test_lark_access.py`）全绿，Core 保持 0 改动；本机 Docker `hermi`（`hermes-team-new`）重建生效，并在授权测试群 `my bots` 完成短问答轻量直答、工具进度原地 `patch` 刷新为表格+折叠块 Card 2.0（含 `<details>` 内嵌代码块实测回读）、`standalone_send` 与审批卡/锁卡/失效卡 2.0 真实发送与回读。证据保存至 `artifacts/issue-47/`。
+- [ ] 待用户在 `my bots` 群验收视觉效果并确认后，再处理提交推送与云端 `ASTRA` 发布。

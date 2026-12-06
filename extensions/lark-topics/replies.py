@@ -30,6 +30,7 @@ class TurnReply:
     closed: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     progress_edits: int = 0
+    is_card: bool = False
     visible_text: str | None = None
     final_preview: str | None = None
     final_chunks: list[str] = field(default_factory=list)
@@ -86,10 +87,11 @@ def decide_send(metadata: dict | None) -> str:
     return "create"
 
 
-def note_created(message_id: str) -> None:
+def note_created(message_id: str, *, is_card: bool = False) -> None:
     turn = current()
     if turn is not None and message_id and not turn.message_id:
         turn.message_id = message_id
+        turn.is_card = bool(is_card)
 
 
 def note_delivered() -> None:

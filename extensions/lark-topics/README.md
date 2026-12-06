@@ -23,3 +23,12 @@ Issue #8 的并发修复将首发、编辑和结束处理放进每轮独立的�
 Lark 文本消息最多编辑 20 次，进度发送与直接编辑共用 18 次预算，预留最终回答和失败收尾。相同内容不重复编辑；超过预算的中间进度不再发出。流式段落边界不算整轮完成，结束时补齐最后一次已定稿预览。超长最终回答沿原话题继续分片，已成功的分片不会因后续失败而重复发送。
 
 本机标准库验证：`python3.13 -m unittest discover -s tests -p 'test_lark_reply_adapter.py' -v`（并发、取消、编辑额度与段落边界）。完整运行记录与真实消息回读留在忽略的 `artifacts/issue-8/`；模拟测试不等于云端群聊端到端通过。
+
+## 易读样式与 Card 2.0（Issue #47）
+
+- 短问答（无表格、无折叠块且非长多节回复）继续走轻量 `post` / `text`，不滥用卡片。
+- 含标准 Markdown 表格、`<details><summary>...</summary>...</details>` 折叠块或多节长回复时，发送层（`cards.py` + `adapter.py`）自动转为无框 Card 2.0：表格转为原生 `table`（单卡最多 5 张，超出转列表），`<details>` 转为默认收起的 `collapsible_panel`（内部表格自动展开为列表以防嵌套报错），`#`/`##`/`###` 柔化为加粗小节，单卡控制 28 KB 安全上限内自动拆片，接口拒绝时自动降级为 `post`/`text`。
+- 带工具进度的回合首发即发极简无框 Card 2.0 进度卡，后续进度和取消/失败收尾全程使用 `im.v1.message.patch` 原地刷新（沿用单轮锁与 18 次编辑预算），定稿后原地 `patch` 为正式 Card 2.0；若复杂卡片被平台拒绝则退化为最简 Markdown 卡片覆盖进度，绝不调 `messages.update` 导致进度残留。
+- `standalone_send` 复用同一 `LarkTopicAdapter` 发送链路，使定时任务与 `send_message` 自动获得 Card 2.0 排版与降级保护；`__init__.py` 通过 `pre_llm_call` 仅向 `feishu` 会话注入简洁排版指引。
+- 执行审批卡与更新确认卡已升级为 Card 2.0（`behaviors: callback` 按钮），锁卡回执与失效提示通过默认收起的 `collapsible_panel` 保留原命令与拦截原因明细。
+- 专项验证：`python3.11 -m unittest tests.test_lark_cards tests.test_lark_approval_adapter tests.test_lark_reply_adapter -v`（Core 耦合测试需在容器内用 `/opt/hermes/.venv/bin/python` 运行 `tests/test_execution_approval_access.py`）。

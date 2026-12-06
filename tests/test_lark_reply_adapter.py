@@ -107,6 +107,7 @@ def _load_adapter():
         "plugins.platforms.feishu.adapter": official,
     }
     with patch.dict(sys.modules, modules):
+        _load_module(f"{PACKAGE}.cards", EXTENSION / "cards.py")
         _load_module(f"{PACKAGE}.replies", EXTENSION / "replies.py")
         _load_module(f"{PACKAGE}.routing", EXTENSION / "routing.py")
         return _load_module(f"{PACKAGE}.adapter", EXTENSION / "adapter.py")

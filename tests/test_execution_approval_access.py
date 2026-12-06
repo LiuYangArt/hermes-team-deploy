@@ -77,7 +77,7 @@ class ApprovalAccessTest(unittest.TestCase):
 
         self.adapter._approval_state = {7: {
             'session_key': 'session', 'chat_id': 'chat', 'message_id': 'old-card',
-            'request_id': 'old-request',
+            'request_id': 'old-request', 'command': 'same command', 'reason': '需要审批',
         }}
         event = SimpleNamespace(
             operator=SimpleNamespace(open_id='ou_admin'),
@@ -92,7 +92,10 @@ class ApprovalAccessTest(unittest.TestCase):
                 loop=None,
             )
 
-        self.assertIn('本次点击没有批准或执行任何命令', response['elements'][0]['content'])
+        self.assertEqual(response['schema'], '2.0')
+        self.assertEqual(response['header']['template'], 'grey')
+        self.assertIn('本次点击没有批准或执行任何命令', response['body']['elements'][0]['content'])
+        self.assertIn('same command', str(response['body']['elements']))
         self.assertEqual(approval.list_gateway_approvals('session'), [current.data])
         self.assertEqual(approval.list_gateway_approvals('other-session'), [other.data])
         self.assertIsNone(current.result)
